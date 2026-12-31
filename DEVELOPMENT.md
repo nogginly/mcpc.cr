@@ -196,3 +196,6 @@ DEVELOPMENT.md            |The way to build, test or lint changes
 ## Contributions
 
 By invitation only for the time being.
+
+Name a branch after what it does, such as `claude/add-mcpc-probe`. This applies to coding agents
+too, even when their session assigns a generated branch name.
