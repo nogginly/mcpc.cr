@@ -452,7 +452,7 @@ Each ends with something that runs and passes specs.
 | 1 | Handshake-era server over JSON replies: `initialize`, tools, resources, templates, prompts, static-token auth, `Origin` checks, `/healthz`, graceful shutdown, the Dockerfile | Basic shape, and the binary story |
 | 2 | Stateless era: `server/discover`, `_meta` and header validation, one handler under both eras | The two-era abstraction |
 | 3 | SSE replies: the sink, progress, logging, cancellation | Streaming and disconnect handling |
-| 4 | Elicitation in both eras | Q1 answered in code |
+| 4 | Elicitation in both eras | D1 holds in code |
 | 5 | List-changed notifications, the GET stream, `subscriptions/listen` | Server push |
 | 6 | Layer 2 macros | The sugar is worth its weight |
 | 7 | OAuth protected-resource metadata, JWT verification | Production authentication |
