@@ -346,42 +346,48 @@ Three levels, each cheap to write:
 | Over a socket | The shard's specs start a real server and drive it with `mcpc`, as a **development** dependency. Both eras are exercised, one with each `Era` |
 | Conformance | The official suite, once the server is complete, as with `mcpc` |
 
-The same handler is run under both eras in a spec, which is how the contract in the next section
+The same handler is run under both eras in a spec, which is how decision D1
 stays honest.
+
+## Decisions
+
+**D1. `context.elicit` follows the stricter era's contract.** `elicit(key, ...)` may run the handler
+more than once. The author asks before any side effect and uses stable keys. The handshake era
+pauses the handler and the stateless era replays it. Every example handler is run under both eras
+in a spec, and a small `context.request_state` helper carries values between rounds, mirroring
+`requestState`.
+
+| Rejected | Why |
+|---|---|
+| Always replay | Handshake-era clients do not understand `input_required` |
+| Pause in the handshake era, raise in the stateless era | The same tool would behave differently per era, which is the leak this shard exists to avoid |
+
+**D2. Handshake-era sessions sit behind a `SessionStore` interface from the start.** The default
+is in memory, which suits one replica. The interface costs about ten lines, and a shared store
+(Redis, say) can be a later shard.
+
+**D3. The dispatcher and the capabilities stay free of HTTP types.** Nothing under `dispatcher/`
+or `capabilities/` mentions `HTTP::Request`, `HTTP::Headers` or a status code. The HTTP layer turns
+headers into plain values first: the `Authorization` header becomes `context.principal`, and the
+session id becomes a session object.
+
+```crystal
+def dispatch(message : JSONRPC::Request, context : Context) : JSONRPC::Response?
+```
+
+This keeps stdio possible later, even though it is a non-goal, and lets `MCPD::Testing::Session`
+call the dispatcher without a socket. Review rule: no `HTTP::` inside those two directories.
 
 ## Open questions
 
-**Q1. What does `context.elicit` mean?** This is the hardest question in the design.
-
-In the handshake era, `elicit` can really pause the handler, send `elicitation/create`, and resume
-with the answer. In the stateless era there is no connection to pause. The server must return
-`input_required`, and the client retries the whole request, so the handler runs again from the top.
-
-| Option | Behaviour | Cost |
-|---|---|---|
-| A. Contract for the stricter era | `elicit(key, ...)` may run the handler more than once. Ask before any side effect, and use stable keys. The handshake era blocks, the stateless era replays | The author must know the rule. Mistakes only show up on the modern era |
-| B. Always replay | One behaviour in both eras: never pause, always re-run | Not possible. Handshake-era clients do not understand `input_required` |
-| C. Block-style API only for the handshake era | Stateless eras raise `NotSupported` | The same tool behaves differently per era, which is the leak we set out to avoid |
-
-I recommend **A**, plus a spec that runs every example handler under both eras. A small
-`context.request_state` helper carries values between rounds, mirroring `requestState`.
-
-**Q2. Should handshake-era sessions be pluggable from the start?** An in-memory store is enough
-for one replica. An interface costs ten lines now, and a shared store (Redis, say) is a later
-shard.
-
-**Q3. Does the dispatcher admit stdio later?** Yes, if it stays free of HTTP types. That is cheap
-to preserve now and expensive to retrofit, so I would keep it as a rule even though stdio is a
-non-goal.
-
-**Q4. Naming.** The module would be `MCPD` and the shard `mcpd`, the "d" for daemon, to sit
+**Q1. Naming.** The module would be `MCPD` and the shard `mcpd`, the "d" for daemon, to sit
 beside `MCPC`. I have not checked whether the shard name is taken. Do that before creating the
 repository.
 
-**Q5. Crystal version floor.** `mcpc` requires 1.20. Matching it keeps CI simple. Whether to test
+**Q2. Crystal version floor.** `mcpc` requires 1.20. Matching it keeps CI simple. Whether to test
 `-Dpreview_mt` and execution contexts can wait until someone asks for CPU-heavy tools.
 
-**Q6. Validation of arguments.** `TypedTool` rejects arguments that do not decode. Whether to also
+**Q3. Validation of arguments.** `TypedTool` rejects arguments that do not decode. Whether to also
 validate against the generated schema (for constraints such as `minimum`) is open; decoding alone
 catches types but not ranges.
 
