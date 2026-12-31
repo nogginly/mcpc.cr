@@ -36,7 +36,8 @@ flowchart LR
 | Acting as an OAuth authorization server | A server only validates tokens. Keycloak, Auth0 and friends issue them |
 | A web framework | The shard serves one MCP endpoint, a health check and optional metadata |
 | Proxying or gateways | Settled earlier: no gateway, so no shared core with `mcpc` is needed yet |
-| Sampling, roots, tasks | Deprecated or experimental; revisit when asked for |
+| Sampling, roots | Deprecated; revisit when asked for |
+| A durable job queue or worker pool | Retries, scheduling and durability are a different product. The app owns them; see D6 |
 
 ## What the author writes
 
@@ -126,7 +127,8 @@ Each one is a small abstract class. A block form exists for one-liners:
 | `log(level, data)` | Sends a log message to the client |
 | `progress(done, total)` | Sends progress, if the client asked for it |
 | `cancelled?` | True once the client has given up on this call |
-| `elicit(key, message, schema)` | Asks the user for input; see the open question below |
+| `on_cancel { ... }` | Runs the block when the call is cancelled, so an outbound request or query can be abandoned |
+| `elicit(key, message, schema)` | Asks the user for input; see D1 |
 | `principal` | Who authenticated, or nil |
 | `client_info`, `client_supports?(:elicitation)` | What the client said about itself |
 
@@ -326,6 +328,7 @@ What `mcpd` provides so that this works:
 | Container binding | The default stays on loopback. The container's `MCPD_HOST=0.0.0.0` is explicit, and so is the authenticator |
 | Health | `GET /healthz` returns 200 once the listener is up. It bypasses authentication and never touches capabilities |
 | Shutdown | On `SIGTERM`: stop accepting, let in-flight calls finish up to a timeout, end open streams with a final event, exit |
+| Limits | `request_timeout`, `max_concurrent_calls` (global and per tool, to protect a database), and an SSE keepalive so that proxies do not drop idle streams. See D6 |
 | Logs | The standard `Log`, to stdout, one line each. A JSON formatter is an option |
 | TLS | Terminate at the proxy or ingress. The stdlib can serve TLS, but a static OpenSSL is awkward, so verify before promising it |
 | Scaling | Stateless era: add replicas freely. Handshake era: sessions live in memory, so use one replica or sticky routing. `SessionStore` is an interface so that a shared store can come later |
@@ -333,9 +336,10 @@ What `mcpd` provides so that this works:
 The README for the shard should carry the Dockerfile above, and a CI job should build it on
 Alpine so that it cannot rot.
 
-CPU-heavy tools block every fiber on the thread. The documentation should say so plainly, and
-should say what to do (run the work in a separate process or thread context). This is a Crystal
-fact of life, not a flaw of the shard.
+CPU-heavy tools block every fiber on the thread, and so does a C library that blocks, such as
+SQLite. Drivers that use Crystal's own sockets cooperate with fibers. The documentation should say
+so plainly, and should say what to do (run the work in a separate process or thread context). This
+is a Crystal fact of life, not a flaw of the shard.
 
 ## Testing
 
@@ -422,6 +426,50 @@ be an optional extra later. A per-tool override of the setting is easy to add if
 `mcpd.cr`. The name has not been searched, so search the shards registry before implementation
 starts. The Crystal floor is 1.20, matching `mcpc`.
 
+**D6. Slow work: hold the request open, or use the protocol's tasks. mcpd tracks jobs but does
+not queue them.** A tool that calls a database or an image service is ordinary handler code, and
+fibers keep other requests moving while it waits. What changes is how long the caller waits.
+
+```mermaid
+flowchart TD
+    A[A tool has to wait on something slow] --> B{{Does it finish within about 30 seconds?}}
+    B -- yes --> P1["Hold the request open<br/>progress, cancellation, timeout, keepalive"]
+    B -- no --> C{{Must the result survive a restart or a second replica?}}
+    C -- yes --> P3["The app owns a durable queue<br/>the tool returns a job handle<br/>a status tool or resource link reads it"]
+    C -- no --> D{{Do the clients support the tasks extension?}}
+    D -- yes --> P2["mcpd tasks<br/>JobStore, background fiber,<br/>the protocol's own status and cancel"]
+    D -- no --> P3
+    style P1 stroke:#2a9d4f,stroke-width:3px
+    style P2 stroke:#2a9d4f,stroke-width:3px
+    style P3 stroke:#2c6fbb,stroke-width:3px
+```
+
+| Pattern | Owner | When |
+|---|---|---|
+| Hold the request open | mcpd | Seconds. Uses progress, cancellation and the controls below |
+| Tasks (`io.modelcontextprotocol/tasks`) | mcpd implements the protocol side | Minutes, with clients that support the extension. **Deferred** until the spec text is read and client support is known |
+| Job handle plus a status tool or resource link | The app | Any duration, and the only pattern that works with every client today |
+
+Added now, as part of the streaming milestone:
+
+| Control | Does |
+|---|---|
+| `request_timeout` | Ends a call that runs too long, and sets `cancelled?` |
+| `max_concurrent_calls` | A limit for the whole server and an optional one per tool, so a burst cannot swamp a database |
+| SSE keepalive | A periodic comment on open streams, since proxies often close idle ones at around 60 seconds |
+| `context.on_cancel` | Lets a handler close its outbound call when the client gives up |
+
+When tasks are built they follow the pattern of D2: a `JobStore` interface with an in-memory
+default, because on the stateless era a status poll can land on any replica. The store records the
+principal that started each job and returns it to that principal only. `SIGTERM` needs a policy for
+jobs still running, and with the in-memory store they are lost on restart, which the documentation
+must say.
+
+| Rejected | Why |
+|---|---|
+| mcpd as a job queue | Durability, retries and worker pools are a different product, and a poor one is worse than none |
+| Inventing a job API as ordinary tools | The protocol already defines tasks, so clients that support them would get nothing from a private convention |
+
 ## Still to check
 
 | Item | How |
@@ -429,6 +477,7 @@ starts. The Crystal floor is 1.20, matching `mcpc`.
 | Whether a bad argument should be a tool result or error -32602, per revision | Read the spec text for each revision before the validation code is written |
 | How the stdlib server notices a client that disconnects mid-stream, and how long shutdown can wait to drain | A spike with the Crystal compiler |
 | Whether a static OpenSSL build is workable, if TLS in the binary is ever wanted | A spike; until then TLS ends at the proxy |
+| What the tasks extension requires of a server, and which clients support it | Read the spec text and survey clients before milestone 8 |
 | Whether `-Dpreview_mt` and execution contexts matter | Wait until someone has CPU-heavy tools |
 
 ## Relationship to `mcpc`
@@ -451,11 +500,12 @@ Each ends with something that runs and passes specs.
 |---|---|---|
 | 1 | Handshake-era server over JSON replies: `initialize`, tools, resources, templates, prompts, static-token auth, `Origin` checks, `/healthz`, graceful shutdown, the Dockerfile | Basic shape, and the binary story |
 | 2 | Stateless era: `server/discover`, `_meta` and header validation, one handler under both eras | The two-era abstraction |
-| 3 | SSE replies: the sink, progress, logging, cancellation | Streaming and disconnect handling |
+| 3 | SSE replies: the sink, progress, logging, cancellation, and the D6 controls (`request_timeout`, `max_concurrent_calls`, keepalive, `on_cancel`) | Streaming, disconnect handling and slow calls |
 | 4 | Elicitation in both eras | D1 holds in code |
 | 5 | List-changed notifications, the GET stream, `subscriptions/listen` | Server push |
 | 6 | Layer 2 macros | The sugar is worth its weight |
 | 7 | OAuth protected-resource metadata, JWT verification | Production authentication |
+| 8 | Tasks: `JobStore`, background runner, the protocol's status and cancel calls. Only after the spec is read | Long-running work without a private job API |
 
 I would build 1 and 2 before anything else, in that order: milestone 1 gives you a server real
 clients can use, and milestone 2 tests whether the abstraction really hides the eras.
@@ -468,4 +518,6 @@ clients can use, and milestone 2 tests whether the abstraction really hides the 
 | The handshake era's server-to-client requests are fiddly | Milestone 4 comes after streaming works, and `mcpc` is the test client |
 | The specification keeps moving | Reuse the weekly spec-watch workflow from `mcpc` |
 | An in-memory session store loses sessions on restart | Document it. Clients are told with a 404 and re-initialize |
+| A slow tool exhausts the database or the server | `max_concurrent_calls`, `request_timeout` and cancellation propagation, all from milestone 3 |
+| Jobs in an in-memory store are lost on restart or invisible to another replica | Say so in the documentation, point durable work at the handle pattern, and keep `JobStore` an interface |
 | Authentication done badly is worse than none | Narrow built-ins, safe defaults, and OAuth only after the basics are tested |
