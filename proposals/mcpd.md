@@ -75,7 +75,8 @@ server.listen
 `TypedTool(T)` decodes the arguments, reports `T`'s JSON Schema as the tool's `inputSchema`, and
 turns a bad argument into the right error. `MCPD::Schema` is the one unavoidable macro: it reads
 the struct's instance variables and builds the schema. A tool that wants raw JSON subclasses
-`MCPD::Tool` and works with `JSON::Any`.
+`MCPD::Tool` and works with `JSON::Any`. Constraint annotations such as `@[MCPD::Range(min: 1, max: 100)]`
+go into the schema and are checked after decoding; see D4.
 
 ### Layer 2: annotated methods (nice to have)
 
@@ -378,18 +379,57 @@ def dispatch(message : JSONRPC::Request, context : Context) : JSONRPC::Response?
 This keeps stdio possible later, even though it is a non-goal, and lets `MCPD::Testing::Session`
 call the dispatcher without a socket. Review rule: no `HTTP::` inside those two directories.
 
-## Open questions
+**D4. Constraints are annotations that feed both the schema and a check.** The macro behind
+`MCPD::Schema` already walks the struct, so the same annotations emit schema keywords and generate
+a validation method that `TypedTool` runs after decoding.
 
-**Q1. Naming.** The module would be `MCPD` and the shard `mcpd`, the "d" for daemon, to sit
-beside `MCPC`. I have not checked whether the shard name is taken. Do that before creating the
-repository.
+```crystal
+struct SearchArguments
+  include JSON::Serializable
+  include MCPD::Schema
 
-**Q2. Crystal version floor.** `mcpc` requires 1.20. Matching it keeps CI simple. Whether to test
-`-Dpreview_mt` and execution contexts can wait until someone asks for CPU-heavy tools.
+  getter query : String
 
-**Q3. Validation of arguments.** `TypedTool` rejects arguments that do not decode. Whether to also
-validate against the generated schema (for constraints such as `minimum`) is open; decoding alone
-catches types but not ranges.
+  @[MCPD::Range(min: 1, max: 100)]
+  getter limit : Int32 = 10
+
+  @[MCPD::OneOf("name", "date")]
+  getter sort : String = "name"
+end
+```
+
+| Setting | Behaviour |
+|---|---|
+| `Validation::Enforce` (default) | Constraints are advertised and checked. A violation is reported as an error in the form the era requires |
+| `Validation::DecodeOnly` | Constraints are advertised but not checked, for tools that write their own error messages |
+
+```crystal
+server.argument_validation = MCPD::Validation::DecodeOnly
+```
+
+The first constraints are `Range`, `OneOf`, `Length` and `Pattern`, and more are added on request.
+Unknown properties are ignored, as `JSON::Serializable` does, and the schema does not say
+`additionalProperties: false`, so the two agree. Untyped tools, which write their own schema, get
+no automatic check; they may override `validate(arguments)`. A general JSON Schema validator can
+be an optional extra later. A per-tool override of the setting is easy to add if someone needs it.
+
+| Rejected | Why |
+|---|---|
+| Decode only | The schema would promise limits the server does not enforce, and every tool author would re-check by hand |
+| A general JSON Schema validator now | A dependency, or about 150 hand-written lines, for constraints that annotations cover |
+
+**D5. Name and floor.** The module is `MCPD` and the shard is `mcpd`, in a repository called
+`mcpd.cr`. The name has not been searched, so search the shards registry before implementation
+starts. The Crystal floor is 1.20, matching `mcpc`.
+
+## Still to check
+
+| Item | How |
+|---|---|
+| Whether a bad argument should be a tool result or error -32602, per revision | Read the spec text for each revision before the validation code is written |
+| How the stdlib server notices a client that disconnects mid-stream, and how long shutdown can wait to drain | A spike with the Crystal compiler |
+| Whether a static OpenSSL build is workable, if TLS in the binary is ever wanted | A spike; until then TLS ends at the proxy |
+| Whether `-Dpreview_mt` and execution contexts matter | Wait until someone has CPU-heavy tools |
 
 ## Relationship to `mcpc`
 
